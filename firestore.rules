@@ -1,0 +1,113 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userRole() {
+      return isSignedIn() ? userDoc().data.role : null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && userRole() == 'admin';
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Users: a user can read/create their own profile (as customer).
+    // Only admins can change roles or read all users.
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+      allow create: if isOwner(userId)
+        && request.resource.data.role == 'customer'
+        && request.resource.data.uid == request.auth.uid;
+      allow update: if isAdmin()
+        || (isOwner(userId)
+            && request.resource.data.role == resource.data.role
+            && request.resource.data.uid == resource.data.uid);
+      allow delete: if isAdmin();
+    }
+
+    // Shipments: customers can create/read their own; admins can read/write.
+    // Customers must not modify payment status, tracking issuance, or admin fields.
+    match /shipments/{shipmentId} {
+      allow read: if isAdmin() || (isSignedIn() && resource.data.customerId == request.auth.uid);
+      allow create: if isSignedIn()
+        && request.resource.data.customerId == request.auth.uid
+        && request.resource.data.paymentStatus == 'unpaid'
+        && request.resource.data.shipmentStatus == 'awaiting_payment'
+        && request.resource.data.trackingIssuanceStatus == 'not_issued'
+        && request.resource.data.carrierTrackingNumber == null;
+      allow update: if isAdmin()
+        || (isSignedIn()
+            && resource.data.customerId == request.auth.uid
+            // customers may only update a limited set of safe fields (e.g. cancel request notes in future)
+            && request.resource.data.customerId == resource.data.customerId
+            && request.resource.data.paymentStatus == resource.data.paymentStatus
+            && request.resource.data.shipmentStatus == resource.data.shipmentStatus
+            && request.resource.data.trackingIssuanceStatus == resource.data.trackingIssuanceStatus
+            && request.resource.data.carrierTrackingNumber == resource.data.carrierTrackingNumber
+            && request.resource.data.carrierId == resource.data.carrierId
+            && request.resource.data.role == resource.data.role);
+      allow delete: if isAdmin();
+    }
+
+    // Payments: customers can read their own; admins can read.
+    // Payment confirmation/verification is server-side only (Cloud Functions / Admin SDK).
+    match /payments/{paymentId} {
+      allow read: if isAdmin() || (isSignedIn() && resource.data.customerId == request.auth.uid);
+      allow create: if isSignedIn()
+        && request.resource.data.customerId == request.auth.uid
+        && request.resource.data.status in ['pending', 'unpaid'];
+      allow update: if false; // server-side only (Admin SDK / Cloud Functions)
+      allow delete: if isAdmin();
+    }
+
+    // Invoices: customers read own, admins manage.
+    match /invoices/{invoiceId} {
+      allow read: if isAdmin() || (isSignedIn() && resource.data.customerId == request.auth.uid);
+      allow create, update, delete: if isAdmin();
+    }
+
+    // Notifications
+    match /notifications/{notificationId} {
+      allow read: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create: if isAdmin();
+      allow update: if isSignedIn() && resource.data.userId == request.auth.uid
+        && request.resource.data.diff(resource.data).changedKeys().hasOnly(['read']);
+      allow delete: if isAdmin();
+    }
+
+    // Tracking events: readable by owner/admin; writable by admin/server only.
+    match /trackingEvents/{eventId} {
+      allow read: if isAdmin() || (isSignedIn() && resource.data.customerId == request.auth.uid);
+      allow create, update, delete: if isAdmin();
+    }
+
+    // Site/public content config: public read, admin write.
+    match /siteContent/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Audit logs: admin read only; server/admin write.
+    match /auditLogs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    // Default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
